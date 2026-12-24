@@ -1,0 +1,19 @@
+workflows:
+  sam-android-apk:
+    name: Build Sam APK
+    max_build_duration: 20
+    environment:
+      java: 17
+    scripts:
+      - name: Build Debug APK
+        script: |
+          set -e
+          if [ -x "./gradlew" ]; then
+            ./gradlew --no-daemon assembleDebug
+          else
+            gradle --no-daemon wrapper --gradle-version 8.5
+            chmod +x ./gradlew
+            ./gradlew --no-daemon assembleDebug
+          fi
+    artifacts:
+      - app/build/outputs/apk/debug/*.apk
