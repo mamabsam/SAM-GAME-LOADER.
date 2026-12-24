@@ -20,6 +20,8 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 public class MainActivity extends Activity implements TextToSpeech.OnInitListener {
 
@@ -27,12 +29,15 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
     private EditText inputText;
     private TextView statusText;
     private boolean isReady = false;
-    private boolean isStopped = false;
+    private volatile boolean isStopped = false;
+
     private Voice bestEnVoice = null;
     private Voice bestFaVoice = null;
+    private boolean hasFaSupport = false;
 
     private final List<String[]> vocabQueue = new ArrayList<>();
-    private int currentIndex = 0;
+    private volatile CountDownLatch currentLatch;
+    private Thread playbackThread;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -69,8 +74,8 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
         layout.addView(inputText);
 
         Button btnPlay = new Button(this);
-        btnPlay.setText("▶ خواندن طبیعی دوزبانه (آفلاین)");
-        btnPlay.setOnClickListener(v -> startReading());
+        btnPlay.setText("▶ خواندن هم‌زمان انگلیسی + فارسی");
+        btnPlay.setOnClickListener(v -> startPlaybackLoop());
         layout.addView(btnPlay);
 
         Button btnSave = new Button(this);
@@ -92,7 +97,7 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
     @Override
     public void onInit(int status) {
         if (status == TextToSpeech.SUCCESS) {
-            selectBestOfflineVoices();
+            detectVoicesAndLanguages();
             tts.setSpeechRate(0.92f);
             tts.setPitch(0.98f);
 
@@ -102,28 +107,39 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
 
                 @Override
                 public void onDone(String utteranceId) {
-                    if (!isStopped && utteranceId.startsWith("NEXT_")) {
-                        runOnUiThread(() -> {
-                            currentIndex++;
-                            speakNextItem();
-                        });
+                    CountDownLatch latch = currentLatch;
+                    if (latch != null) {
+                        latch.countDown();
                     }
                 }
 
                 @Override
-                public void onError(String utteranceId) {}
+                public void onError(String utteranceId) {
+                    CountDownLatch latch = currentLatch;
+                    if (latch != null) {
+                        latch.countDown();
+                    }
+                }
             });
 
             isReady = true;
-            statusText.setText("آماده | انگلیسی: " + (bestEnVoice != null ? "آفلاین بهینه" : "پیش‌فرض")
-                    + " | فارسی: " + (bestFaVoice != null ? "آفلاین بهینه" : "پیش‌فرض"));
+            String faStatus = hasFaSupport
+                    ? (bestFaVoice != null ? "فعال (آفلاین)" : "فعال (سیستم)")
+                    : "پیدا نشد! (در تنظیمات TTS بسته فارسی نصب کنید)";
+            statusText.setText("آماده | EN: " + (bestEnVoice != null ? "فعال" : "پیش‌فرض") + " | FA: " + faStatus);
         } else {
             statusText.setText("خطا در راه‌اندازی موتور TTS اندروید.");
         }
     }
 
-    private void selectBestOfflineVoices() {
+    private void detectVoicesAndLanguages() {
         try {
+            Locale faLocale = new Locale("fa", "IR");
+            int avail = tts.isLanguageAvailable(faLocale);
+            hasFaSupport = (avail == TextToSpeech.LANG_AVAILABLE
+                    || avail == TextToSpeech.LANG_COUNTRY_AVAILABLE
+                    || avail == TextToSpeech.LANG_COUNTRY_VAR_AVAILABLE);
+
             Set<Voice> voices = tts.getVoices();
             if (voices == null) return;
 
@@ -132,16 +148,19 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
 
             for (Voice v : voices) {
                 if (v.isNetworkConnectionRequired()) continue;
+                Locale loc = v.getLocale();
+                if (loc == null) continue;
 
-                String lang = v.getLocale().getLanguage();
+                String lang = loc.getLanguage();
                 int quality = v.getQuality();
 
-                if ("en".equals(lang) && "US".equals(v.getLocale().getCountry())) {
+                if ("en".equals(lang) && "US".equals(loc.getCountry())) {
                     if (quality > enScore) {
                         enScore = quality;
                         bestEnVoice = v;
                     }
                 } else if ("fa".equals(lang)) {
+                    hasFaSupport = true;
                     if (quality > faScore) {
                         faScore = quality;
                         bestFaVoice = v;
@@ -152,20 +171,19 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
         }
     }
 
-    private void startReading() {
+    private void startPlaybackLoop() {
         if (!isReady) {
             Toast.makeText(this, "موتور صوتی هنوز آماده نیست.", Toast.LENGTH_SHORT).show();
             return;
         }
-        String raw = inputText.getText().toString().trim();
-        if (raw.isEmpty()) return;
+        stopReading();
 
         vocabQueue.clear();
-        String[] lines = raw.split("\n");
+        String[] lines = inputText.getText().toString().split("\n");
         for (String line : lines) {
             String clean = line.trim();
             if (clean.isEmpty()) continue;
-            if (clean.equalsIgnoreCase("English | معنی") || clean.startsWith("گروه ")) {
+            if (clean.equalsIgnoreCase("English | معنی") || clean.startsWith("گروه ") || clean.contains("کتاب ششم")) {
                 continue;
             }
             if (clean.contains("|")) {
@@ -176,49 +194,81 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
             }
         }
 
-        if (vocabQueue.isEmpty()) return;
-
-        isStopped = false;
-        currentIndex = 0;
-        statusText.setText("در حال خواندن (" + vocabQueue.size() + " مورد)...");
-        speakNextItem();
-    }
-
-    private void speakNextItem() {
-        if (isStopped || currentIndex >= vocabQueue.size()) {
-            statusText.setText("خواندن کامل شد.");
+        if (vocabQueue.isEmpty()) {
+            statusText.setText("متنی برای خواندن پیدا نشد.");
             return;
         }
 
-        String[] pair = vocabQueue.get(currentIndex);
-        String en = pair[0];
-        String fa = pair[1];
+        isStopped = false;
+        playbackThread = new Thread(() -> {
+            for (int i = 0; i < vocabQueue.size(); i++) {
+                if (isStopped) break;
 
+                String[] pair = vocabQueue.get(i);
+                String en = pair[0];
+                String fa = pair[1];
+                final int idx = i + 1;
+                final int total = vocabQueue.size();
+
+                runOnUiThread(() -> statusText.setText("در حال خواندن (" + idx + "/" + total + "): " + en));
+
+                if (!en.isEmpty()) {
+                    applyEnglishVoice();
+                    speakAndWait(en, "EN_" + i);
+                }
+
+                if (isStopped) break;
+                sleepQuiet(350);
+
+                if (!fa.isEmpty()) {
+                    applyPersianVoice();
+                    speakAndWait(fa, "FA_" + i);
+                }
+
+                if (isStopped) break;
+                sleepQuiet(700);
+            }
+
+            runOnUiThread(() -> statusText.setText(isStopped ? "متوقف شد." : "خواندن کامل شد."));
+        });
+        playbackThread.start();
+    }
+
+    private void applyEnglishVoice() {
         if (bestEnVoice != null) {
             tts.setVoice(bestEnVoice);
         } else {
             tts.setLanguage(Locale.US);
         }
-        HashMap<String, String> pEn = new HashMap<>();
-        pEn.put(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, "EN_" + currentIndex);
-        tts.speak(en, TextToSpeech.QUEUE_ADD, pEn);
+    }
 
-        tts.playSilentUtterance(450, TextToSpeech.QUEUE_ADD, "PAUSE1_" + currentIndex);
+    private void applyPersianVoice() {
+        if (bestFaVoice != null) {
+            tts.setVoice(bestFaVoice);
+            return;
+        }
+        Locale faIR = new Locale("fa", "IR");
+        int res = tts.setLanguage(faIR);
+        if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
+            tts.setLanguage(new Locale("fa"));
+        }
+    }
 
-        if (!fa.isEmpty()) {
-            if (bestFaVoice != null) {
-                tts.setVoice(bestFaVoice);
-            } else {
-                tts.setLanguage(new Locale("fa", "IR"));
-            }
-            HashMap<String, String> pFa = new HashMap<>();
-            pFa.put(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, "NEXT_" + currentIndex);
-            tts.speak(fa, TextToSpeech.QUEUE_ADD, pFa);
+    private void speakAndWait(String text, String id) {
+        currentLatch = new CountDownLatch(1);
+        HashMap<String, String> params = new HashMap<>();
+        params.put(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, id);
+        tts.speak(text, TextToSpeech.QUEUE_FLUSH, params);
+        try {
+            currentLatch.await(12, TimeUnit.SECONDS);
+        } catch (InterruptedException ignored) {
+        }
+    }
 
-            tts.playSilentUtterance(800, TextToSpeech.QUEUE_ADD, "PAUSE2_" + currentIndex);
-        } else {
-            currentIndex++;
-            speakNextItem();
+    private void sleepQuiet(long ms) {
+        try {
+            Thread.sleep(ms);
+        } catch (InterruptedException ignored) {
         }
     }
 
@@ -238,12 +288,7 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
                     .replace("؛", "، ")
                     .replace("\n", ". ");
 
-            if (bestFaVoice != null) {
-                tts.setVoice(bestFaVoice);
-            } else {
-                tts.setLanguage(new Locale("fa", "IR"));
-            }
-
+            applyPersianVoice();
             int result = tts.synthesizeToFile(cleanForFile, null, outFile, "EXPORT_WAV");
             if (result == TextToSpeech.SUCCESS) {
                 statusText.setText("ذخیره شد در:\n" + outFile.getAbsolutePath());
@@ -258,14 +303,20 @@ public class MainActivity extends Activity implements TextToSpeech.OnInitListene
 
     private void stopReading() {
         isStopped = true;
-        if (tts != null) tts.stop();
+        CountDownLatch latch = currentLatch;
+        if (latch != null) {
+            latch.countDown();
+        }
+        if (tts != null) {
+            tts.stop();
+        }
         statusText.setText("متوقف شد.");
     }
 
     @Override
     protected void onDestroy() {
+        stopReading();
         if (tts != null) {
-            tts.stop();
             tts.shutdown();
         }
         super.onDestroy();
